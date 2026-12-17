@@ -64,16 +64,46 @@ def _client(model: str | None, *, web_search: bool = False):
 
 
 def _response(prompt: str, model: str | None = None, *, web_search: bool = False,
-              include_metadata: bool = False) -> str | tuple[str, dict[str, Any]]:
+              include_metadata: bool = False, stage: str = "request") -> str | tuple[str, dict[str, Any]]:
     client, selected_model = _client(model, web_search=web_search)
     kwargs: dict[str, Any] = {"model": selected_model, "input": prompt}
     if web_search:
         # Responses API web search grounds research in current web results.
         kwargs["tools"] = [{"type": "web_search"}]
     started = time.perf_counter()
+    timeout = float(os.environ.get("OPENAI_TIMEOUT_SECONDS", DEFAULT_OPENAI_TIMEOUT_SECONDS))
     try:
-        result = client.responses.create(**kwargs)
+        background = os.environ.get("OPENAI_BACKGROUND_RESPONSES", "").strip() == "1"
+        if background:
+            result = client.responses.create(**kwargs, background=True)
+            response_id = getattr(result, "id", None)
+            status = getattr(result, "status", "unknown")
+            while status in {"queued", "in_progress"}:
+                if time.perf_counter() - started >= timeout:
+                    raise TimeoutError(
+                        f"OpenAI stage '{stage}' timed out; status={status}; response_id={response_id or 'unavailable'}"
+                    )
+                try:
+                    result = client.responses.retrieve(response_id)
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"OpenAI stage '{stage}' polling failed; status={status}; response_id={response_id or 'unavailable'}"
+                    ) from exc
+                response_id = getattr(result, "id", response_id)
+                status = getattr(result, "status", "unknown")
+                if status in {"queued", "in_progress"}:
+                    remaining = timeout - (time.perf_counter() - started)
+                    if remaining > 0:
+                        time.sleep(min(1.0, remaining))
+            if status != "completed":
+                raise RuntimeError(
+                    f"OpenAI stage '{stage}' failed; status={status}; response_id={response_id or 'unavailable'}"
+                )
+        else:
+            result = client.responses.create(**kwargs)
     except Exception as exc:
+        if isinstance(exc, (TimeoutError,)) or (isinstance(exc, RuntimeError) and str(exc).startswith("OpenAI stage '")):
+            raise
         cause = exc
         cause_chain = []
         seen: set[int] = set()
@@ -309,7 +339,7 @@ Independently synthesize the complete supplied evidence base, including the Rese
         else:
             prompt += "\n\nProduce a concise, specific Markdown artifact. Cite only source URLs already in the supplied research artifact."
     response = _response(prompt, model, web_search=(capability in {"research", "research_challenge", "targeted_research"}),
-                         include_metadata=(capability == "research_challenge"))
+                         include_metadata=(capability == "research_challenge"), stage=spec["name"])
     response_metadata: dict[str, Any] = {}
     if capability == "research_challenge":
         content, response_metadata = response  # type: ignore[misc]
