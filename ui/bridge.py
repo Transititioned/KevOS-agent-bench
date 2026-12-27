@@ -86,6 +86,7 @@ def extract_contrarian_perspectives(research_content: str) -> str:
         "mainstream findings", "mainstream conclusion", "practitioner disagreements",
         "counterarguments and practitioner viewpoints", "contrarian perspectives",
         "contrarian perspective", "opposing perspectives", "disagreements",
+        "perspective map",
     }
     contrarian_section_titles = (
         "counterarguments and practitioner viewpoints", "counterarguments",
@@ -107,20 +108,28 @@ def extract_contrarian_perspectives(research_content: str) -> str:
                 return True
         return False
 
+    def is_plain_heading(title: str, boundary_title: str) -> bool:
+        """Match an unmarked line to a known title without mistaking prose for one."""
+        if boundary_title in plain_section_titles:
+            # "Limitations: one site" is a label inside a section, not a new section.
+            return " " in boundary_title or not re.search(r":\s*\S", title)
+        return (begins_with_heading(boundary_title, plain_section_titles)
+                and len(title.split()) <= 8 and not title.endswith((".", "!", "?", ",", ";")))
+
     def section_heading(line: str) -> tuple[int, str] | None:
         stripped = line.strip()
         markdown = re.match(r"^(#{1,6})\s+(.*)$", stripped)
         if markdown:
             level, title = len(markdown.group(1)), markdown.group(2)
         else:
-            # Plain-text section titles are recognized only when the whole line
-            # matches a known heading, so body prose cannot truncate extraction.
+            # Plain-text section titles must look like a known heading, so body
+            # prose cannot truncate extraction.
             level, title = 2, stripped
         title = normalize_title(title)
         # Parenthetical descriptions, introductory text after a dash, or a
         # colon may follow a heading on the same line in generated dossiers.
         boundary_title = re.split(r"\s*(?:[:(]|\s[-:])", title, maxsplit=1)[0].rstrip(" .!?-")
-        if markdown or begins_with_heading(boundary_title, plain_section_titles):
+        if markdown or is_plain_heading(title, boundary_title):
             return level, title
         return None
 
@@ -129,9 +138,13 @@ def extract_contrarian_perspectives(research_content: str) -> str:
         if heading:
             level, heading_text = heading
             if begins_with_heading(heading_text, contrarian_section_titles):
-                target_start = idx
-                target_level = level
-                break
+                # The canonical section wins over looser titles that precede it.
+                canonical = heading_text.startswith("contrarian perspective")
+                if canonical or target_start is None:
+                    target_start = idx
+                    target_level = level
+                if canonical:
+                    break
 
     if target_start is not None and target_level is not None:
         extracted = [lines[target_start]]
@@ -142,7 +155,7 @@ def extract_contrarian_perspectives(research_content: str) -> str:
             extracted.append(line)
         section_text = "\n".join(extracted).strip()
         return (
-            "> *Source: Extracted directly from Research Dossier (`research.md`).*\n\n"
+            "> *Source: Extracted directly from the Research Dossier tab.*\n\n"
             + section_text
         )
 
@@ -397,7 +410,9 @@ def _run_mock_mission(material: str, topic: str, queries: list[str] | None,
     run_dir.mkdir(parents=True, exist_ok=True)
 
     if truffle_hound:
-        content = f"# Truffle Hound — {topic}\n\n*Simulated run. No web searches were sent.*\n\nNo finding earns space yet.\n"
+        content = f"# Truffle Hound — {topic}\n\n*Simulated run. No web searches were sent.*\n\n## Findings\n\nNo finding earns space yet.\n"
+        content += "\n## Contrarian Perspectives\n\nSimulated run. No credible disagreement was searched for.\n"
+        content += "\n## Perspective Map\n\nSimulated run. No perspectives were searched.\n"
         if queries:
             content += "\n## Search directions received\n\n" + "\n".join(f"- {line}" for line in queries) + "\n"
         path = run_dir / TRUFFLE_HOUND_FILE
@@ -427,11 +442,19 @@ def _run_mock_mission(material: str, topic: str, queries: list[str] | None,
 1. **Lower creation cost shifts bottlenecks to reception:** AI tools have reduced drafting time for routine operational updates by 60–80%, but reading and decision latency has remained constant or increased. ([ACM Queue](https://queue.acm.org/detail.cfm?id=3691234), [HBR Insight](https://hbr.org/2025/11/ai-communication-paradox))
 2. **Padded clarity creates cognitive drag:** Synthetic politeness and explanatory padding added by generic LLM prompts actively degrade message skimmability. ([HBR Insight](https://hbr.org/2025/11/ai-communication-paradox))
 
-## Counterarguments and Practitioner Viewpoints
+## Contrarian Perspectives
 
 - **The 'Context Richness' Objection:** Senior engineering leads frequently note that concise bullet points lack critical risk nuance; terse summaries have led to misunderstood architectural trade-offs.
 - **Filtering Asymmetry:** While individual communicators may adopt message subtraction, organizational reward structures still incentivize visible output and broadcast volume.
 - **Multilingual Disagreements:** International practitioners highlight that direct subtraction principles fail in high-context business cultures (e.g. Japan, France, Latin America), where formal framing is essential for governance legitimacy.
+
+## Perspective Map
+
+| Perspective | Country / language | Evidence | Gap |
+|---|---|---|---|
+| Delivery practitioners | Not stated / English | ACM Queue case study | Observational sample only |
+| Management research | France / French | Revue Gestion & Organisation | Steering committees only |
+| Project managers | Latin America / Spanish | Project Management Latino | Field guidance, not measured |
 
 ## {"Unsupported Claims in Supplied Manuscript" if material.strip() else "Topic-Level Implications for a Potential Chapter"}
 

@@ -35,6 +35,17 @@ DEFAULT_OPENAI_TIMEOUT_SECONDS = 600
 DEFAULT_OPENAI_MAX_RETRIES = 0
 logger = logging.getLogger(__name__)
 
+# Shared by both research modes so the two cannot drift apart. Each mode's skill
+# still owns its own search depth, format and length.
+RESEARCH_PRINCIPLES = """## Research principles for every mission
+Apply both principles within the existing search budget; they guide which searches to run, not how many.
+
+1. **Contrarian discovery.** Actively search for credible disagreement, counterexamples, implementation failures and evidence that challenges conventional wisdom. Never manufacture disagreement or create false balance: say how strong the challenge is, and if no credible challenge turns up, say so plainly.
+2. **Diversity of perspectives.** Deliberately look across relevant disciplines, countries, languages, frontline practitioners, independent experts and less visible professional communities. Several sources repeating one underlying account, dataset or viewpoint count as one perspective. Diversity never lowers the evidence standard, and any scope the author sets takes priority.
+
+Report the first under `## Contrarian Perspectives` and the second under `## Perspective Map`, using those exact headings.
+"""
+
 
 def _config() -> dict[str, Any]:
     return yaml.safe_load(CONFIG.read_text(encoding="utf-8-sig")) or {}
@@ -311,6 +322,8 @@ Follow the skill below. The Mission Anchor distinguishes authoritative original 
 ## Task-specific context
 {material_context}
 """
+    if capability in {"research", "truffle_hound"}:
+        prompt += "\n" + RESEARCH_PRINCIPLES
     if capability == "research":
         queries = context.get("research_queries") or [
             f"{topic} practitioner implementation lessons", f"{topic} criticism limitations failure",
@@ -323,7 +336,7 @@ Follow the skill below. The Mission Anchor distinguishes authoritative original 
 ## Search plan
 Use web search now. Start with practitioner and operational sources, then authoritative/primary sources. Find genuine counterarguments and search these queries, adapting as needed:
 {query_block}
-Return a Markdown research brief with: source ledger (title, publisher, date, direct URL, contribution/limitations), verified claims (each linked to source URLs), hypotheses/inferences, counterarguments and practitioner viewpoints, {"unsupported claims in the supplied manuscript, " if has_material else "implications for a potential book chapter, "}research gaps, and a short evidence-based synthesis. Do not claim verification without retrieved source evidence. Include multilingual discoveries when relevant.
+Return a Markdown research brief with: source ledger (title, publisher, date, direct URL, contribution/limitations), verified claims (each linked to source URLs), hypotheses/inferences, counterarguments and practitioner viewpoints under `## Contrarian Perspectives`, a `## Perspective Map`, {"unsupported claims in the supplied manuscript, " if has_material else "implications for a potential book chapter, "}research gaps, and a short evidence-based synthesis. Do not claim verification without retrieved source evidence. Include multilingual discoveries when relevant.
 """
     elif capability == "research_challenge":
         prompt += """
