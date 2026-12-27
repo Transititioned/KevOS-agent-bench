@@ -27,6 +27,7 @@ from scripts.kevos_book_harness import (
 
 # Concurrency lock to prevent accidental duplicate paid API requests
 _MISSION_LOCK = threading.Lock()
+TRUFFLE_HOUND_FILE = "truffle-hound.md"
 
 
 def is_mission_busy() -> bool:
@@ -170,6 +171,13 @@ def generate_consolidated_report(run_id: str, artifacts: dict[str, Any], topic: 
         except Exception:
             feedback_text = ""
 
+    if Path(artifacts.get("research", {}).get("path", "")).name == TRUFFLE_HOUND_FILE:
+        parts = ["# KevOS Agent Bench — Truffle Hound", f"**Run ID:** `{run_id}`", research_text]
+        if feedback_text.strip():
+            parts.extend(["## Reviewer Feedback Log", feedback_text.strip()])
+        report_path.write_text("\n\n".join(parts) + "\n", encoding="utf-8")
+        return str(report_path)
+
     challenge_heading = bool(challenge_text)
     parts = [
         f"# KevOS Agent Bench — Research Mission Report",
@@ -217,6 +225,7 @@ def run_mission_backend(
     mock_mode: bool = False,
     enable_research_challenge: bool = False,
     enable_selective_re_research: bool = False,
+    truffle_hound: bool = False,
 ) -> dict[str, Any]:
     """Execute research mission using backend hooks or test mock mode."""
     # Check concurrency lock
@@ -231,6 +240,9 @@ def run_mission_backend(
     try:
         clean_material = (material or "").strip()
         clean_topic = (topic or "").strip()
+        if truffle_hound and (enable_research_challenge or enable_selective_re_research):
+            return {"success": False, "error": "Choose Standard research to enable Challenge or Selective Re-Research.",
+                    "run_id": None, "mock": False}
         if enable_selective_re_research and not enable_research_challenge:
             return {"success": False, "error": "Selective Re-Research requires Research Challenge to be enabled.", "run_id": None, "mock": False}
         if not clean_material and not clean_topic:
@@ -250,7 +262,8 @@ def run_mission_backend(
 
         if mock_mode:
             # Simulated offline test execution for UI evaluation
-            return _run_mock_mission(clean_material, clean_topic, queries, enable_research_challenge, enable_selective_re_research)
+            return _run_mock_mission(clean_material, clean_topic, queries, enable_research_challenge,
+                                     enable_selective_re_research, truffle_hound=truffle_hound)
 
         # Real backend invocation
         result = run_book_mission(
@@ -259,6 +272,7 @@ def run_mission_backend(
             research_queries=queries,
             enable_research_challenge=enable_research_challenge,
             enable_selective_re_research=enable_selective_re_research,
+            truffle_hound=truffle_hound,
         )
 
         run_id = result.get("run_id", "")
@@ -276,6 +290,7 @@ def run_mission_backend(
             "mock": False,
             "challenge_error": result.get("challenge_error"),
             "challenge_metadata": result.get("challenge_metadata", {}),
+            "research_metadata": result.get("research_metadata", {}),
             "re_research_skip_reason": result.get("re_research_skip_reason", ""),
             "targeted_research_error": result.get("targeted_research_error"),
         }
@@ -307,6 +322,7 @@ def load_previous_run(run_id: str) -> dict[str, Any]:
         ("consolidated_findings", "consolidated-findings.md"),
         ("adversarial_review", "adversarial-review.md"),
         ("editorial_enrichment", "editorial-enrichment.md"),
+        ("truffle_hound", TRUFFLE_HOUND_FILE),
     ]:
         try:
             art = get_artifact(clean_id, filename)
@@ -319,6 +335,9 @@ def load_previous_run(run_id: str) -> dict[str, Any]:
             "success": False,
             "error": f"Could not load artifacts for run '{clean_id}': {'; '.join(errors)}",
         }
+
+    if "truffle_hound" in artifacts:
+        artifacts = {"research": artifacts["truffle_hound"]}
 
     # Generate or locate consolidated report
     download_path = generate_consolidated_report(clean_id, artifacts)
@@ -370,11 +389,22 @@ def record_user_feedback(run_id: str, feedback: str, target_artifact: str | None
 
 def _run_mock_mission(material: str, topic: str, queries: list[str] | None,
                       enable_research_challenge: bool = False,
-                      enable_selective_re_research: bool = False) -> dict[str, Any]:
+                      enable_selective_re_research: bool = False,
+                      truffle_hound: bool = False) -> dict[str, Any]:
     """Simulate a test mission for offline UI verification without making live API calls."""
     run_id = f"book-mock-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
     run_dir = ROOT / "runs" / run_id / "kevos-book"
     run_dir.mkdir(parents=True, exist_ok=True)
+
+    if truffle_hound:
+        content = f"# Truffle Hound — {topic}\n\n*Simulated run. No web searches were sent.*\n\nNo finding earns space yet.\n"
+        if queries:
+            content += "\n## Search directions received\n\n" + "\n".join(f"- {line}" for line in queries) + "\n"
+        path = run_dir / TRUFFLE_HOUND_FILE
+        path.write_text(content, encoding="utf-8")
+        artifacts = {"research": {"path": str(path), "content": content}}
+        return {"success": True, "run_id": run_id, "artifacts": artifacts, "status": "complete", "mock": True,
+                "download_path": generate_consolidated_report(run_id, artifacts, topic=topic)}
 
     disclaimer = (
         "> ⚠️ **MOCK / TEST DATA**: This run was executed in Test Mode for UI evaluation. "

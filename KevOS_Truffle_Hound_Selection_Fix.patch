@@ -1,0 +1,117 @@
+diff --git a/scripts/kevos_book_harness.py b/scripts/kevos_book_harness.py
+index 3e1886c81c56448b175b21539d2f1158aed83870..94fed44b6521eb72745b2f8310449fc1aedb6c02 100644
+--- a/scripts/kevos_book_harness.py
++++ b/scripts/kevos_book_harness.py
+@@ -372,12 +372,19 @@ Independently synthesize the complete supplied evidence base, including the Rese
+     else:
+         content = response  # type: ignore[assignment]
+     if capability == "truffle_hound":
+-        trace = [f"- Web tool calls: {response_metadata['web_tool_calls']}"]
++        content = content.rstrip()
++        directions = context.get("research_queries") or context.get("research_directions") or []
++        if isinstance(directions, str):
++            directions = directions.splitlines()
++        if directions:
++            content += "\n\n## Search directions sent\n\n" + "\n".join(f"- {line}" for line in directions)
++        trace = [f"- Built-in tool call limit requested: {TRUFFLE_HOUND_MAX_TOOL_CALLS}",
++                 f"- Web tool calls reported: {response_metadata['web_tool_calls']}"]
+         for query in response_metadata["search_queries"]:
+             trace.append("- Search query: " + " ".join(query.split()))
+         if not response_metadata["search_queries"]:
+             trace.append("- The provider did not return query text for this response.")
+-        content = content.rstrip() + "\n\n## Search trace from the provider\n\n" + "\n".join(trace)
++        content += "\n\n## Search trace from the provider\n\n" + "\n".join(trace)
+     path = run_dir / spec["output_file"]
+     # Publish each completed stage atomically before returning to the pipeline.
+     temporary_path = path.with_suffix(path.suffix + ".tmp")
+diff --git a/tests/test_truffle_hound.py b/tests/test_truffle_hound.py
+index 7c39ba7ef83e90ab5e230bd353007355677325e5..a8cca2f475e59308a486e479ca80f5345b46a5de 100644
+--- a/tests/test_truffle_hound.py
++++ b/tests/test_truffle_hound.py
+@@ -43,6 +43,9 @@ class TruffleHoundTests(unittest.TestCase):
+         self.assertIn(query, request["input"])
+         self.assertIn("We already covered training.", request["input"])
+         self.assertNotIn("Perspective-Guided Discovery", request["input"])
++        self.assertIn(f"## Search directions sent\n\n- {query}", artifact["content"])
++        self.assertIn("Built-in tool call limit requested: 8", artifact["content"])
++        self.assertIn("Web tool calls reported: 1", artifact["content"])
+         self.assertIn(f"- Search query: {query}", artifact["content"])
+         self.assertIn("No finding earns space yet.", artifact["content"])
+         self.assertEqual(result["research_metadata"]["usage"]["total_tokens"], 91)
+@@ -74,6 +77,8 @@ class TruffleHoundTests(unittest.TestCase):
+         self.assertFalse(toggle.fn("Standard")[0]["visible"])
+         callback = next(function for function in app.fns.values() if function.fn.__name__ == "handle_run_mission")
+         self.assertEqual(len(callback.inputs), 14)
++        for field in callback.inputs[-2:]:
++            self.assertEqual(field.get_block_name(), "checkboxgroup")
+         with tempfile.TemporaryDirectory() as tmp, patch.object(harness, "ROOT", Path(tmp)), \
+                 patch.object(bridge, "ROOT", Path(tmp)):
+             output = callback.fn("Chapter baseline", "Question", "Find a documented handoff.", True, False, False,
+@@ -98,6 +103,15 @@ class TruffleHoundTests(unittest.TestCase):
+             callback.fn("Chapter", "Question", "Original notes", False, False, False, "Standard", *scope)
+             self.assertEqual(run.call_args.kwargs["additional_directions"], "Original notes")
+ 
++    def test_ui_rejects_an_empty_required_source_selection_before_research(self):
++        app = app_ui.build_app()
++        callback = next(function for function in app.fns.values() if function.fn.__name__ == "handle_run_mission")
++        with patch.object(app_ui, "run_mission_backend") as run:
++            result = callback.fn("Chapter", "Question", "", False, False, False, "Truffle Hound",
++                                 "Work psychology", "France", "French", None, None, [], ["Source types"])
++        self.assertIn("Fill in or untick these required settings: Source types", result[0])
++        run.assert_not_called()
++
+     def test_micro_mission_rejects_extra_paid_stages(self):
+         with patch.object(harness, "_response") as response:
+             with self.assertRaisesRegex(ValueError, "Choose Standard"):
+diff --git a/ui/app_ui.py b/ui/app_ui.py
+index b69bc0268581c3481e3a123b720958cef35f94a0..f58d7585ed995aed3ea59b1e16e62479b0db5720 100644
+--- a/ui/app_ui.py
++++ b/ui/app_ui.py
+@@ -1,6 +1,7 @@
+ """Gradio UI construction and event wiring for KevOS Agent Bench."""
+ from __future__ import annotations
+ 
++from html import escape
+ from pathlib import Path
+ import gradio as gr
+ 
+@@ -94,21 +95,21 @@ def build_app() -> gr.Blocks:
+                         with gr.Row():
+                             published_from = gr.Number(label="Published from year", precision=0, minimum=1, min_width=140)
+                             published_to = gr.Number(label="Published through year", precision=0, minimum=1, min_width=140)
+-                        source_types = gr.Dropdown(
++                        source_types = gr.CheckboxGroup(
+                             choices=["Practitioner writing", "Academic research and archives",
+                                      "Professional associations and conferences", "Public-sector reports",
+                                      "Case studies and postmortems"],
+                             value=[],
+-                            multiselect=True,
+                             label="Source types",
+-                            info="Leave blank to search across source types.",
++                            info="Tick the kinds of sources you want. Leave them clear to search across all types.",
++                            interactive=True,
+                         )
+-                        required_settings = gr.Dropdown(
++                        required_settings = gr.CheckboxGroup(
+                             choices=["Place or region", "Search languages", "Publication years", "Source types"],
+                             value=[],
+-                            multiselect=True,
+                             label="Required settings",
+-                            info="Choose which filled-in settings must match. The rest are preferences.",
++                            info="Tick the filled-in settings a shortlisted source must match. Tick Source types here only to require one of the types selected above.",
++                            interactive=True,
+                         )
+                     challenge_checkbox = gr.Checkbox(
+                         label="Enable Research Challenge",
+@@ -293,6 +294,11 @@ def build_app() -> gr.Blocks:
+                         ("Source types", "Source types (any of the selected types)", ", ".join(sources or [])),
+                     ]
+                     required_keys = set(required or [])
++                    missing = required_keys - {key for key, _, value in settings if value}
++                    if missing:
++                        names = escape(", ".join(sorted(missing)))
++                        return _error_callback_result(
++                            f'<div class="status-box status-error">❌ <strong>Error:</strong> Fill in or untick these required settings: {names}.</div>', 12)
+                     selected = [f"{label}: {value} ({'required' if key in required_keys else 'preferred'})"
+                                 for key, label, value in settings if value]
+                     if selected:

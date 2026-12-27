@@ -1,6 +1,7 @@
 """Gradio UI construction and event wiring for KevOS Agent Bench."""
 from __future__ import annotations
 
+from html import escape
 from pathlib import Path
 import gradio as gr
 
@@ -80,6 +81,36 @@ def build_app() -> gr.Blocks:
                         label="Test Mode (Mock Data for Offline UI Evaluation)",
                         value=False,
                     )
+                    mission_type = gr.Radio(
+                        choices=["Standard", "Truffle Hound"],
+                        value="Standard",
+                        label="Mission type",
+                        info="Truffle Hound searches original-language sources for up to three chapter additions.",
+                    )
+                    with gr.Group(visible=False) as truffle_controls:
+                        search_field = gr.Textbox(label="Field or discipline", placeholder="e.g. Work psychology")
+                        with gr.Row():
+                            search_place = gr.Textbox(label="Place or region", placeholder="e.g. France", min_width=140)
+                            search_languages = gr.Textbox(label="Search languages", placeholder="e.g. French", min_width=140)
+                        with gr.Row():
+                            published_from = gr.Number(label="Published from year", precision=0, minimum=1, min_width=140)
+                            published_to = gr.Number(label="Published through year", precision=0, minimum=1, min_width=140)
+                        source_types = gr.CheckboxGroup(
+                            choices=["Practitioner writing", "Academic research and archives",
+                                     "Professional associations and conferences", "Public-sector reports",
+                                     "Case studies and postmortems"],
+                            value=[],
+                            label="Source types",
+                            info="Tick the kinds of sources you want. Leave them clear to search across all types.",
+                            interactive=True,
+                        )
+                        required_settings = gr.CheckboxGroup(
+                            choices=["Place or region", "Search languages", "Publication years", "Source types"],
+                            value=[],
+                            label="Required settings",
+                            info="Tick the filled-in settings a shortlisted source must match. Tick Source types here only to require one of the types selected above.",
+                            interactive=True,
+                        )
                     challenge_checkbox = gr.Checkbox(
                         label="Enable Research Challenge",
                         value=False,
@@ -89,7 +120,6 @@ def build_app() -> gr.Blocks:
                         value=False,
                         interactive=False,
                     )
-                    gr.Markdown("*Enable Research Challenge first. Selective Re-Research runs at most once when Challenge finds a credible unresolved question.*")
                     run_btn = gr.Button(
                         "Run Research Mission",
                         variant="primary",
@@ -193,8 +223,19 @@ def build_app() -> gr.Blocks:
             outputs=[material_input],
         )
 
-        challenge_checkbox.change(fn=lambda enabled: gr.update(interactive=True) if enabled else gr.update(interactive=False, value=False),
-                                  inputs=[challenge_checkbox], outputs=[rerearch_checkbox])
+        def update_mission_fields(mode: str):
+            standard = mode == "Standard"
+            return (
+                gr.update(visible=not standard),
+                gr.update(visible=standard, interactive=standard, value=False),
+                gr.update(visible=standard, interactive=False, value=False),
+            )
+
+        mission_type.change(fn=update_mission_fields, inputs=[mission_type],
+                            outputs=[truffle_controls, challenge_checkbox, rerearch_checkbox])
+        challenge_checkbox.change(fn=lambda enabled, mode: gr.update(interactive=True)
+                                  if enabled and mode == "Standard" else gr.update(interactive=False, value=False),
+                                  inputs=[challenge_checkbox, mission_type], outputs=[rerearch_checkbox])
 
         def handle_recent_runs_change(selected_run: str | None) -> str:
             return selected_run or ""
@@ -223,13 +264,53 @@ def build_app() -> gr.Blocks:
             mock_mode: bool,
             enable_challenge: bool,
             enable_rerearch: bool,
+            mode: str,
+            field: str = "",
+            place: str = "",
+            languages: str = "",
+            first_year: int | None = None,
+            last_year: int | None = None,
+            sources: list[str] | None = None,
+            required: list[str] | None = None,
         ):
             try:
+                truffle_hound = mode == "Truffle Hound"
                 clean_material = (material or "").strip()
                 clean_topic = (topic or "").strip()
                 if not clean_material and not clean_topic:
                     return _error_callback_result(
                         '<div class="status-box status-error">❌ <strong>Error:</strong> Enter a research topic or provide book section material to start a mission.</div>', 12)
+
+                if truffle_hound:
+                    if first_year is not None and last_year is not None and first_year > last_year:
+                        return _error_callback_result(
+                            '<div class="status-box status-error">❌ <strong>Error:</strong> The first publication year must be at or before the last year.</div>', 12)
+                    settings = [
+                        ("Field or discipline", "Field or discipline", (field or "").strip()),
+                        ("Place or region", "Place or region", (place or "").strip()),
+                        ("Search languages", "Original search and source languages", (languages or "").strip()),
+                        ("Publication years", "Earliest original publication year", str(first_year) if first_year is not None else ""),
+                        ("Publication years", "Latest original publication year", str(last_year) if last_year is not None else ""),
+                        ("Source types", "Source types (any of the selected types)", ", ".join(sources or [])),
+                    ]
+                    required_keys = set(required or [])
+                    missing = required_keys - {key for key, _, value in settings if value}
+                    if missing:
+                        names = escape(", ".join(sorted(missing)))
+                        return _error_callback_result(
+                            f'<div class="status-box status-error">❌ <strong>Error:</strong> Fill in or untick these required settings: {names}.</div>', 12)
+                    selected = [f"{label}: {value} ({'required' if key in required_keys else 'preferred'})"
+                                for key, label, value in settings if value]
+                    if selected:
+                        directions = "\n".join([
+                            "Truffle Hound search settings. Use these choices when the free-text directions conflict.",
+                            *selected,
+                            "Shortlist only sources that meet every required setting. If a requirement is unmet or could not be verified, "
+                            "say so and keep those sources in a separate leads note. Briefly explain departures from preferences.",
+                            "For dates use the source's original publication, not when it was digitised or posted again.",
+                            "Summarise the search settings actually used in the brief.",
+                            (directions or "").strip(),
+                        ]).strip()
 
                 # Invoke backend
                 result = run_mission_backend(
@@ -237,8 +318,9 @@ def build_app() -> gr.Blocks:
                     topic=topic,
                     additional_directions=directions,
                     mock_mode=mock_mode,
-                    enable_research_challenge=enable_challenge,
-                    enable_selective_re_research=enable_rerearch,
+                    enable_research_challenge=enable_challenge and not truffle_hound,
+                    enable_selective_re_research=enable_rerearch and not truffle_hound,
+                    truffle_hound=truffle_hound,
                 )
 
                 if not result.get("success"):
@@ -254,7 +336,7 @@ def build_app() -> gr.Blocks:
                 research_text = artifacts.get("research", {}).get("content", "*Empty research artifact*")
                 challenge_text = artifacts.get("research_challenge", {}).get("content", "*Research Challenge was not enabled for this mission.*")
                 selected_question_text = "*No further investigation was warranted.*"
-                if enable_rerearch:
+                if enable_rerearch and not truffle_hound:
                     selected_match = __import__("re").search(r"(?im)^Research question:\s*(.+)$", challenge_text)
                     selected_question_text = (selected_match.group(1).strip() if selected_match else result.get("re_research_skip_reason", "No further investigation was warranted."))
                 targeted_text = artifacts.get("targeted_research", {}).get("content", "*" + result.get("re_research_skip_reason", "Selective Re-Research was not run.") + "*")
@@ -278,7 +360,15 @@ def build_app() -> gr.Blocks:
                 elif is_mock:
                     status_html = (
                         f'<div class="status-box status-mock">⚠️ <strong>TEST MODE COMPLETED (Simulated):</strong> '
-                        f'Displaying mock research & critique for UI evaluation. Run ID: <code>{run_id}</code></div>'
+                        f'Displaying mock research for UI evaluation. Run ID: <code>{run_id}</code></div>'
+                    )
+                elif truffle_hound:
+                    usage = result.get("research_metadata", {}).get("usage", {})
+                    tokens = usage.get("total_tokens")
+                    spent = f" {tokens} tokens." if tokens is not None else ""
+                    status_html = (
+                        f'<div class="status-box status-success">✅ <strong>Truffle Hound completed:</strong> '
+                        f'Open Research Dossier for the shortlist and search trace.{spent} Run ID: <code>{run_id}</code></div>'
                     )
                 else:
                     challenge_meta = result.get("challenge_metadata", {})
@@ -326,7 +416,8 @@ def build_app() -> gr.Blocks:
 
         run_btn.click(
             fn=handle_run_mission,
-            inputs=[material_input, topic_input, directions_input, mock_checkbox, challenge_checkbox, rerearch_checkbox],
+            inputs=[material_input, topic_input, directions_input, mock_checkbox, challenge_checkbox, rerearch_checkbox, mission_type,
+                    search_field, search_place, search_languages, published_from, published_to, source_types, required_settings],
             outputs=[
                 status_banner,
                 research_output,

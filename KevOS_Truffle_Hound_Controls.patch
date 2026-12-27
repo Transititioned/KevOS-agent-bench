@@ -1,0 +1,186 @@
+diff --git a/RUNNER.md b/RUNNER.md
+index 25878fdbb34a50299321a250e6031095c9b964b2..cdfd1d618d861da55ac8183fdc7bda622d174a81 100644
+--- a/RUNNER.md
++++ b/RUNNER.md
+@@ -21,3 +21,3 @@ cp .env.example .env
+ 
+-In the web app, select **Truffle Hound** under **Mission type**. Give it one question and paste the existing passage or a sentence describing what the chapter already says. Use **Additional Research Directions** for relevant regions, local-language leads or a source type you want it to try. The results appear under **Research Dossier** and export as a short Markdown brief. Select **Standard** for a full dossier with separate review stages.
++In the web app, select **Truffle Hound** under **Mission type**. Give it one question and paste the existing passage or a sentence describing what the chapter already says. Use the Truffle Hound fields for the discipline, place, original search languages, original publication years, and source types. Leave fields blank for a broader search. Use **Required settings** to tell the researcher to put sources that miss a chosen requirement in a separate leads note. Add local search terms or practitioner examples under **Additional Research Directions**. **Test Mode** shows the directions that would be sent. Results appear under **Research Dossier** and export as a short Markdown brief. Select **Standard** for a full dossier with separate review stages.
+ 
+diff --git a/tests/test_truffle_hound.py b/tests/test_truffle_hound.py
+index 270f2437eaf027b4b7cea4d93838ee0425e8e88f..7c39ba7ef83e90ab5e230bd353007355677325e5 100644
+--- a/tests/test_truffle_hound.py
++++ b/tests/test_truffle_hound.py
+@@ -66,14 +66,37 @@ class TruffleHoundTests(unittest.TestCase):
+         mode = next(component for component in radios if component["props"]["label"] == "Mission type")
+         self.assertEqual(mode["props"]["value"], "Standard")
+         self.assertIn(["Truffle Hound", "Truffle Hound"], [list(choice) for choice in mode["props"]["choices"]])
++        toggle = next(function for function in app.fns.values() if function.fn.__name__ == "update_mission_fields")
++        controls, challenge, rerearch = toggle.fn("Truffle Hound")
++        self.assertTrue(controls["visible"])
++        self.assertFalse(challenge["visible"])
++        self.assertFalse(rerearch["visible"])
++        self.assertFalse(toggle.fn("Standard")[0]["visible"])
+         callback = next(function for function in app.fns.values() if function.fn.__name__ == "handle_run_mission")
+-        self.assertEqual(len(callback.inputs), 7)
++        self.assertEqual(len(callback.inputs), 14)
+         with tempfile.TemporaryDirectory() as tmp, patch.object(harness, "ROOT", Path(tmp)), \
+                 patch.object(bridge, "ROOT", Path(tmp)):
+-            output = callback.fn("Chapter baseline", "Question", "", True, False, False, "Truffle Hound")
++            output = callback.fn("Chapter baseline", "Question", "Find a documented handoff.", True, False, False,
++                                 "Truffle Hound", "Work psychology", "France", "French", 1980, 2015,
++                                 ["Academic research and archives"], ["Place or region", "Publication years"])
+         self.assertEqual(len(output), 12)
+         self.assertIn("TEST MODE COMPLETED", output[0])
+         self.assertIn("No web searches were sent", output[1])
++        for text in ("Field or discipline: Work psychology", "Place or region: France (required)", "languages: French (preferred)",
++                     "publication year: 1980 (required)", "publication year: 2015 (required)", "Academic research and archives (preferred)",
++                     "Shortlist only sources that meet every required setting", "Find a documented handoff."):
++            self.assertIn(text, output[1])
++
++    def test_ui_rejects_reversed_years_for_truffle_hound_and_ignores_hidden_fields_for_standard(self):
++        app = app_ui.build_app()
++        callback = next(function for function in app.fns.values() if function.fn.__name__ == "handle_run_mission")
++        scope = ("Work psychology", "France", "French", 2025, 2000, ["Practitioner writing"], ["Publication years"])
++        with patch.object(app_ui, "run_mission_backend", return_value={"success": False, "error": "Stop here"}) as run:
++            result = callback.fn("Chapter", "Question", "Original notes", False, False, False, "Truffle Hound", *scope)
++            self.assertIn("first publication year", result[0])
++            run.assert_not_called()
++            callback.fn("Chapter", "Question", "Original notes", False, False, False, "Standard", *scope)
++            self.assertEqual(run.call_args.kwargs["additional_directions"], "Original notes")
+ 
+     def test_micro_mission_rejects_extra_paid_stages(self):
+         with patch.object(harness, "_response") as response:
+diff --git a/ui/app_ui.py b/ui/app_ui.py
+index 643106b7ba8e91088c4686c1645ba01a281b7265..b69bc0268581c3481e3a123b720958cef35f94a0 100644
+--- a/ui/app_ui.py
++++ b/ui/app_ui.py
+@@ -86,6 +86,30 @@ def build_app() -> gr.Blocks:
+                         label="Mission type",
+                         info="Truffle Hound searches original-language sources for up to three chapter additions.",
+                     )
++                    with gr.Group(visible=False) as truffle_controls:
++                        search_field = gr.Textbox(label="Field or discipline", placeholder="e.g. Work psychology")
++                        with gr.Row():
++                            search_place = gr.Textbox(label="Place or region", placeholder="e.g. France", min_width=140)
++                            search_languages = gr.Textbox(label="Search languages", placeholder="e.g. French", min_width=140)
++                        with gr.Row():
++                            published_from = gr.Number(label="Published from year", precision=0, minimum=1, min_width=140)
++                            published_to = gr.Number(label="Published through year", precision=0, minimum=1, min_width=140)
++                        source_types = gr.Dropdown(
++                            choices=["Practitioner writing", "Academic research and archives",
++                                     "Professional associations and conferences", "Public-sector reports",
++                                     "Case studies and postmortems"],
++                            value=[],
++                            multiselect=True,
++                            label="Source types",
++                            info="Leave blank to search across source types.",
++                        )
++                        required_settings = gr.Dropdown(
++                            choices=["Place or region", "Search languages", "Publication years", "Source types"],
++                            value=[],
++                            multiselect=True,
++                            label="Required settings",
++                            info="Choose which filled-in settings must match. The rest are preferences.",
++                        )
+                     challenge_checkbox = gr.Checkbox(
+                         label="Enable Research Challenge",
+                         value=False,
+@@ -95,7 +119,6 @@ def build_app() -> gr.Blocks:
+                         value=False,
+                         interactive=False,
+                     )
+-                    gr.Markdown("*Standard missions can use Challenge and Selective Re-Research. Truffle Hound runs one search pass.*")
+                     run_btn = gr.Button(
+                         "Run Research Mission",
+                         variant="primary",
+@@ -199,10 +222,16 @@ def build_app() -> gr.Blocks:
+             outputs=[material_input],
+         )
+ 
+-        def reset_review_options(mode: str):
+-            return gr.update(interactive=mode == "Standard", value=False), gr.update(interactive=False, value=False)
++        def update_mission_fields(mode: str):
++            standard = mode == "Standard"
++            return (
++                gr.update(visible=not standard),
++                gr.update(visible=standard, interactive=standard, value=False),
++                gr.update(visible=standard, interactive=False, value=False),
++            )
+ 
+-        mission_type.change(fn=reset_review_options, inputs=[mission_type], outputs=[challenge_checkbox, rerearch_checkbox])
++        mission_type.change(fn=update_mission_fields, inputs=[mission_type],
++                            outputs=[truffle_controls, challenge_checkbox, rerearch_checkbox])
+         challenge_checkbox.change(fn=lambda enabled, mode: gr.update(interactive=True)
+                                   if enabled and mode == "Standard" else gr.update(interactive=False, value=False),
+                                   inputs=[challenge_checkbox, mission_type], outputs=[rerearch_checkbox])
+@@ -235,6 +264,13 @@ def build_app() -> gr.Blocks:
+             enable_challenge: bool,
+             enable_rerearch: bool,
+             mode: str,
++            field: str = "",
++            place: str = "",
++            languages: str = "",
++            first_year: int | None = None,
++            last_year: int | None = None,
++            sources: list[str] | None = None,
++            required: list[str] | None = None,
+         ):
+             try:
+                 truffle_hound = mode == "Truffle Hound"
+@@ -244,6 +280,32 @@ def build_app() -> gr.Blocks:
+                     return _error_callback_result(
+                         '<div class="status-box status-error">❌ <strong>Error:</strong> Enter a research topic or provide book section material to start a mission.</div>', 12)
+ 
++                if truffle_hound:
++                    if first_year is not None and last_year is not None and first_year > last_year:
++                        return _error_callback_result(
++                            '<div class="status-box status-error">❌ <strong>Error:</strong> The first publication year must be at or before the last year.</div>', 12)
++                    settings = [
++                        ("Field or discipline", "Field or discipline", (field or "").strip()),
++                        ("Place or region", "Place or region", (place or "").strip()),
++                        ("Search languages", "Original search and source languages", (languages or "").strip()),
++                        ("Publication years", "Earliest original publication year", str(first_year) if first_year is not None else ""),
++                        ("Publication years", "Latest original publication year", str(last_year) if last_year is not None else ""),
++                        ("Source types", "Source types (any of the selected types)", ", ".join(sources or [])),
++                    ]
++                    required_keys = set(required or [])
++                    selected = [f"{label}: {value} ({'required' if key in required_keys else 'preferred'})"
++                                for key, label, value in settings if value]
++                    if selected:
++                        directions = "\n".join([
++                            "Truffle Hound search settings. Use these choices when the free-text directions conflict.",
++                            *selected,
++                            "Shortlist only sources that meet every required setting. If a requirement is unmet or could not be verified, "
++                            "say so and keep those sources in a separate leads note. Briefly explain departures from preferences.",
++                            "For dates use the source's original publication, not when it was digitised or posted again.",
++                            "Summarise the search settings actually used in the brief.",
++                            (directions or "").strip(),
++                        ]).strip()
++
+                 # Invoke backend
+                 result = run_mission_backend(
+                     material=clean_material,
+@@ -348,7 +410,8 @@ def build_app() -> gr.Blocks:
+ 
+         run_btn.click(
+             fn=handle_run_mission,
+-            inputs=[material_input, topic_input, directions_input, mock_checkbox, challenge_checkbox, rerearch_checkbox, mission_type],
++            inputs=[material_input, topic_input, directions_input, mock_checkbox, challenge_checkbox, rerearch_checkbox, mission_type,
++                    search_field, search_place, search_languages, published_from, published_to, source_types, required_settings],
+             outputs=[
+                 status_banner,
+                 research_output,
+diff --git a/ui/bridge.py b/ui/bridge.py
+index defe27c9c8dbe035718a844458478580e8167073..1e0c3e32b1dd6cc4881f86729587cc6e65e2904f 100644
+--- a/ui/bridge.py
++++ b/ui/bridge.py
+@@ -398,6 +398,8 @@ def _run_mock_mission(material: str, topic: str, queries: list[str] | None,
+ 
+     if truffle_hound:
+         content = f"# Truffle Hound — {topic}\n\n*Simulated run. No web searches were sent.*\n\nNo finding earns space yet.\n"
++        if queries:
++            content += "\n## Search directions received\n\n" + "\n".join(f"- {line}" for line in queries) + "\n"
+         path = run_dir / TRUFFLE_HOUND_FILE
+         path.write_text(content, encoding="utf-8")
+         artifacts = {"research": {"path": str(path), "content": content}}

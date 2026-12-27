@@ -29,6 +29,8 @@ CONFIG = ROOT / "config" / "kevos_book_capabilities.yaml"
 DEFAULT_MODEL = "gpt-5.5"
 MAX_MATERIAL_CHARS = 24000
 MAX_CHALLENGE_SOURCES = 6
+TRUFFLE_HOUND_MAX_TOOL_CALLS = 8
+TRUFFLE_HOUND_MAX_OUTPUT_TOKENS = 5000
 DEFAULT_OPENAI_TIMEOUT_SECONDS = 600
 DEFAULT_OPENAI_MAX_RETRIES = 0
 logger = logging.getLogger(__name__)
@@ -64,12 +66,18 @@ def _client(model: str | None, *, web_search: bool = False):
 
 
 def _response(prompt: str, model: str | None = None, *, web_search: bool = False,
-              include_metadata: bool = False, stage: str = "request") -> str | tuple[str, dict[str, Any]]:
+              include_metadata: bool = False, stage: str = "request",
+              max_tool_calls: int | None = None,
+              max_output_tokens: int | None = None) -> str | tuple[str, dict[str, Any]]:
     client, selected_model = _client(model, web_search=web_search)
     kwargs: dict[str, Any] = {"model": selected_model, "input": prompt}
     if web_search:
         # Responses API web search grounds research in current web results.
         kwargs["tools"] = [{"type": "web_search"}]
+    if max_tool_calls is not None:
+        kwargs["max_tool_calls"] = max_tool_calls
+    if max_output_tokens is not None:
+        kwargs["max_output_tokens"] = max_output_tokens
     started = time.perf_counter()
     timeout = float(os.environ.get("OPENAI_TIMEOUT_SECONDS", DEFAULT_OPENAI_TIMEOUT_SECONDS))
     try:
@@ -101,6 +109,8 @@ def _response(prompt: str, model: str | None = None, *, web_search: bool = False
                 )
         else:
             result = client.responses.create(**kwargs)
+            if max_output_tokens is not None and getattr(result, "status", None) in {"incomplete", "failed"}:
+                raise RuntimeError(f"OpenAI stage '{stage}' ended with status={result.status}.")
     except Exception as exc:
         if isinstance(exc, (TimeoutError,)) or (isinstance(exc, RuntimeError) and str(exc).startswith("OpenAI stage '")):
             raise
@@ -120,6 +130,16 @@ def _response(prompt: str, model: str | None = None, *, web_search: bool = False
         return text
     usage = getattr(result, "usage", None)
     metadata: dict[str, Any] = {"duration_seconds": round(time.perf_counter() - started, 3)}
+    if max_tool_calls is not None:
+        searches = [item for item in (getattr(result, "output", None) or [])
+                    if getattr(item, "type", None) == "web_search_call"]
+        queries: list[str] = []
+        for call in searches:
+            action = getattr(call, "action", None)
+            terms = getattr(action, "queries", None) or [getattr(action, "query", None)]
+            queries.extend(term for term in terms if isinstance(term, str) and term.strip())
+        metadata["web_tool_calls"] = len(searches)
+        metadata["search_queries"] = list(dict.fromkeys(queries))
     if usage is not None:
         if isinstance(usage, Mapping):
             metadata["usage"] = dict(usage)
@@ -132,6 +152,8 @@ def _response(prompt: str, model: str | None = None, *, web_search: bool = False
 
 def _context_text(context: Mapping[str, Any], capability: str) -> str:
     anchor = _mission_anchor(context)
+    if capability == "truffle_hound":
+        return anchor
     material = str(context.get("material", "")).strip()
     if capability == "research":
         if material:
@@ -333,18 +355,36 @@ Use web search to investigate only the selected question, with enough searching 
 
 Independently synthesize the complete supplied evidence base, including the Research dossier, optional Challenge and Selective Re-Research, and Adversarial Review. This capability runs even when optional stages are disabled. Produce `# Consolidated Findings` with major themes, minor themes, conditional approaches, evidence strength and source qualifications, contradictions, avoidable mistakes, unresolved hypotheses, and implications for the chapter. Preserve claim/source relationships and distinguish verified observations, single-source reports, interpretations and speculation. Reconcile disagreements only when evidence supports doing so; otherwise state both positions and their limitations. Do not use placeholder descriptions or treat inclusion in an artifact as verification.
 """
-    else:
+    elif capability != "truffle_hound":
         if capability == "editorial_enrichment" and not has_material:
             prompt += "\n\nProvide general editorial angles and suggested book content for this topic, grounded in the research and review. Do not invent or imply passage-specific edits. Cite only source URLs already in the supplied research artifact."
         else:
             prompt += "\n\nProduce a concise, specific Markdown artifact. Cite only source URLs already in the supplied research artifact."
-    response = _response(prompt, model, web_search=(capability in {"research", "research_challenge", "targeted_research"}),
-                         include_metadata=(capability == "research_challenge"), stage=spec["name"])
+    limits = {"max_tool_calls": TRUFFLE_HOUND_MAX_TOOL_CALLS,
+              "max_output_tokens": TRUFFLE_HOUND_MAX_OUTPUT_TOKENS} if capability == "truffle_hound" else {}
+    response = _response(prompt, model,
+                         web_search=(capability in {"research", "research_challenge", "targeted_research", "truffle_hound"}),
+                         include_metadata=(capability in {"research_challenge", "truffle_hound"}),
+                         stage=spec["name"], **limits)
     response_metadata: dict[str, Any] = {}
-    if capability == "research_challenge":
+    if capability in {"research_challenge", "truffle_hound"}:
         content, response_metadata = response  # type: ignore[misc]
     else:
         content = response  # type: ignore[assignment]
+    if capability == "truffle_hound":
+        content = content.rstrip()
+        directions = context.get("research_queries") or context.get("research_directions") or []
+        if isinstance(directions, str):
+            directions = directions.splitlines()
+        if directions:
+            content += "\n\n## Search directions sent\n\n" + "\n".join(f"- {line}" for line in directions)
+        trace = [f"- Built-in tool call limit requested: {TRUFFLE_HOUND_MAX_TOOL_CALLS}",
+                 f"- Web tool calls reported: {response_metadata['web_tool_calls']}"]
+        for query in response_metadata["search_queries"]:
+            trace.append("- Search query: " + " ".join(query.split()))
+        if not response_metadata["search_queries"]:
+            trace.append("- The provider did not return query text for this response.")
+        content += "\n\n## Search trace from the provider\n\n" + "\n".join(trace)
     path = run_dir / spec["output_file"]
     # Publish each completed stage atomically before returning to the pipeline.
     temporary_path = path.with_suffix(path.suffix + ".tmp")
@@ -386,7 +426,8 @@ def save_feedback(run_id: str, feedback: str | Mapping[str, Any], *, artifact_na
 def run_book_mission(material: str = "", *, topic: str | None = None, run_id: str | None = None,
                      model: str | None = None, research_queries: list[str] | None = None,
                      enable_research_challenge: bool = False,
-                     enable_selective_re_research: bool = False) -> dict[str, Any]:
+                     enable_selective_re_research: bool = False,
+                     truffle_hound: bool = False) -> dict[str, Any]:
     """Run the book workflow stages; original input is never changed."""
     if not isinstance(material, str):
         raise ValueError("material must be a string")
@@ -399,6 +440,8 @@ def run_book_mission(material: str = "", *, topic: str | None = None, run_id: st
     # Snapshot once so every stage receives the same immutable rendering of
     # original user inputs, even as the artifact set grows through the mission.
     common["_mission_anchor"] = _mission_anchor(common)
+    if truffle_hound and (enable_research_challenge or enable_selective_re_research):
+        raise ValueError("Choose Standard research to enable Challenge or Selective Re-Research.")
     if enable_selective_re_research and not enable_research_challenge:
         raise ValueError("Selective Re-Research requires Research Challenge to be enabled.")
     artifacts: dict[str, dict[str, str]] = {}
@@ -419,6 +462,11 @@ def run_book_mission(material: str = "", *, topic: str | None = None, run_id: st
                     time.perf_counter() - mission_started,
                     stage_result.get("artifact", {}).get("path", "<unknown>"))
         return stage_result
+
+    if truffle_hound:
+        result = run_stage("Truffle Hound", "truffle_hound", common)
+        return {"run_id": run_id, "artifacts": {"research": result["artifact"]},
+                "status": "complete", "research_metadata": result["metadata"]}
 
     result = run_stage("Research", "research", common)
     artifacts["research"] = result["artifact"]

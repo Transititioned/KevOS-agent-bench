@@ -1,0 +1,6 @@
+$patch = ".\KevOS_Truffle_Hound_Controls.patch"
+if (-not (Select-String -Path .\ui\app_ui.py -SimpleMatch 'label="Required settings"' -Quiet)) {
+    git apply --check $patch
+    if ($LASTEXITCODE -eq 0) { git apply $patch }
+}
+Select-String -Path .\ui\app_ui.py -SimpleMatch 'label="Required settings"'

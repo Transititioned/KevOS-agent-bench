@@ -1,0 +1,505 @@
+diff --git a/RUNNER.md b/RUNNER.md
+index c6ad0db733ded268a1044215a0a197d5bf8c0cd4..25878fdbb34a50299321a250e6031095c9b964b2 100644
+--- a/RUNNER.md
++++ b/RUNNER.md
+@@ -15,3 +15,20 @@ python -m venv .venv
+ source .venv/Scripts/activate
+ pip install -r requirements.txt
+ cp .env.example .env
++```
++
++## Truffle Hound micro missions
++
++In the web app, select **Truffle Hound** under **Mission type**. Give it one question and paste the existing passage or a sentence describing what the chapter already says. Use **Additional Research Directions** for relevant regions, local-language leads or a source type you want it to try. The results appear under **Research Dossier** and export as a short Markdown brief. Select **Standard** for a full dossier with separate review stages.
++
++For practitioner discovery, give one or two examples in **Additional Research Directions** and say what makes them useful. For example, [David Jarrard on change](https://jarrardinc.com/jarrard-insights/quick-think/2023/05/change-management-of-course-you-care/) uses published ideas to explain a practical leadership problem. [Massaro's project management archive](https://massaroconsulting.com/tag/project-management/) leads to pieces such as [Dan Hopmans on role creep during an ERP rollout](https://massaroconsulting.com/2020/03/how-to-identify-and-combat-role-creep/). Then specify where to look for similar authors. For instance, “Find comparable project delivery writing by named practitioners at smaller firms in Germany. Search in German and give me one argument grounded in an actual project.”
++
++You can also start with just a field and place. Give the Hound a local professional community to search or let it find one. Follow conference programmes, association references and specialist newsletters back to the author and their original work. Bring back the original work and, where useful, one link that shows its connection to the professional community. Treat traffic estimates as optional context.
++
++A first mission for the adoption chapter:
++
++- **Research Topic / Question:** Find one documented case where a team kept part of an AI pilot and dropped another once ordinary work resumed. What made the difference?
++- **Book Section Material:** We already cover task fit, training, review and ownership. Our fictional invoice team keeps record gathering and takes back the explanation. Find a small detail that sharpens this example, or a different workflow that exposes a useful exception.
++- **Additional Research Directions:** Start with Japanese and French practitioner or public-sector write-ups. Try local terms for what changed after the trial, how work settled into a routine, and what a team stopped doing. Follow leads into original accounts.
++
++The mode makes a single Responses request with at most eight built-in tool calls and a 5,000-token generation limit, including reasoning. It asks for zero to three additions and displays the provider's search queries when available. A tool call can contain more than one query.
+diff --git a/config/kevos_book_capabilities.yaml b/config/kevos_book_capabilities.yaml
+index fd96375d64f5b82b15e4e8f373e1c066c3ddc0fc..fcc8b1f023e56132ccde77134d7179a09b2317c9 100644
+--- a/config/kevos_book_capabilities.yaml
++++ b/config/kevos_book_capabilities.yaml
+@@ -4,6 +4,11 @@ capabilities:
+     description: Find practitioner evidence, credible contrarian perspectives and multilingual sources; record verified claims, hypotheses and gaps.
+     skill_file: skills/source-research/SKILL.md
+     output_file: research.md
++  truffle_hound:
++    name: Truffle Hound
++    description: Find a few distinctive, well-sourced details for one editorial question, starting with original-language sources.
++    skill_file: skills/truffle-hound/SKILL.md
++    output_file: truffle-hound.md
+   research_challenge:
+     name: Research Challenge
+     description: Independently inspect a bounded shortlist of research sources for overlooked, source-supported insights.
+diff --git a/scripts/kevos_book_harness.py b/scripts/kevos_book_harness.py
+index b2c2adabbe3bab75562b4ffe0fe77affaea94cfb..3e1886c81c56448b175b21539d2f1158aed83870 100644
+--- a/scripts/kevos_book_harness.py
++++ b/scripts/kevos_book_harness.py
+@@ -29,6 +29,8 @@ CONFIG = ROOT / "config" / "kevos_book_capabilities.yaml"
+ DEFAULT_MODEL = "gpt-5.5"
+ MAX_MATERIAL_CHARS = 24000
+ MAX_CHALLENGE_SOURCES = 6
++TRUFFLE_HOUND_MAX_TOOL_CALLS = 8
++TRUFFLE_HOUND_MAX_OUTPUT_TOKENS = 5000
+ DEFAULT_OPENAI_TIMEOUT_SECONDS = 600
+ DEFAULT_OPENAI_MAX_RETRIES = 0
+ logger = logging.getLogger(__name__)
+@@ -64,12 +66,18 @@ def _client(model: str | None, *, web_search: bool = False):
+ 
+ 
+ def _response(prompt: str, model: str | None = None, *, web_search: bool = False,
+-              include_metadata: bool = False, stage: str = "request") -> str | tuple[str, dict[str, Any]]:
++              include_metadata: bool = False, stage: str = "request",
++              max_tool_calls: int | None = None,
++              max_output_tokens: int | None = None) -> str | tuple[str, dict[str, Any]]:
+     client, selected_model = _client(model, web_search=web_search)
+     kwargs: dict[str, Any] = {"model": selected_model, "input": prompt}
+     if web_search:
+         # Responses API web search grounds research in current web results.
+         kwargs["tools"] = [{"type": "web_search"}]
++    if max_tool_calls is not None:
++        kwargs["max_tool_calls"] = max_tool_calls
++    if max_output_tokens is not None:
++        kwargs["max_output_tokens"] = max_output_tokens
+     started = time.perf_counter()
+     timeout = float(os.environ.get("OPENAI_TIMEOUT_SECONDS", DEFAULT_OPENAI_TIMEOUT_SECONDS))
+     try:
+@@ -101,6 +109,8 @@ def _response(prompt: str, model: str | None = None, *, web_search: bool = False
+                 )
+         else:
+             result = client.responses.create(**kwargs)
++            if max_output_tokens is not None and getattr(result, "status", None) in {"incomplete", "failed"}:
++                raise RuntimeError(f"OpenAI stage '{stage}' ended with status={result.status}.")
+     except Exception as exc:
+         if isinstance(exc, (TimeoutError,)) or (isinstance(exc, RuntimeError) and str(exc).startswith("OpenAI stage '")):
+             raise
+@@ -120,6 +130,16 @@ def _response(prompt: str, model: str | None = None, *, web_search: bool = False
+         return text
+     usage = getattr(result, "usage", None)
+     metadata: dict[str, Any] = {"duration_seconds": round(time.perf_counter() - started, 3)}
++    if max_tool_calls is not None:
++        searches = [item for item in (getattr(result, "output", None) or [])
++                    if getattr(item, "type", None) == "web_search_call"]
++        queries: list[str] = []
++        for call in searches:
++            action = getattr(call, "action", None)
++            terms = getattr(action, "queries", None) or [getattr(action, "query", None)]
++            queries.extend(term for term in terms if isinstance(term, str) and term.strip())
++        metadata["web_tool_calls"] = len(searches)
++        metadata["search_queries"] = list(dict.fromkeys(queries))
+     if usage is not None:
+         if isinstance(usage, Mapping):
+             metadata["usage"] = dict(usage)
+@@ -132,6 +152,8 @@ def _response(prompt: str, model: str | None = None, *, web_search: bool = False
+ 
+ def _context_text(context: Mapping[str, Any], capability: str) -> str:
+     anchor = _mission_anchor(context)
++    if capability == "truffle_hound":
++        return anchor
+     material = str(context.get("material", "")).strip()
+     if capability == "research":
+         if material:
+@@ -333,18 +355,29 @@ Use web search to investigate only the selected question, with enough searching
+ 
+ Independently synthesize the complete supplied evidence base, including the Research dossier, optional Challenge and Selective Re-Research, and Adversarial Review. This capability runs even when optional stages are disabled. Produce `# Consolidated Findings` with major themes, minor themes, conditional approaches, evidence strength and source qualifications, contradictions, avoidable mistakes, unresolved hypotheses, and implications for the chapter. Preserve claim/source relationships and distinguish verified observations, single-source reports, interpretations and speculation. Reconcile disagreements only when evidence supports doing so; otherwise state both positions and their limitations. Do not use placeholder descriptions or treat inclusion in an artifact as verification.
+ """
+-    else:
++    elif capability != "truffle_hound":
+         if capability == "editorial_enrichment" and not has_material:
+             prompt += "\n\nProvide general editorial angles and suggested book content for this topic, grounded in the research and review. Do not invent or imply passage-specific edits. Cite only source URLs already in the supplied research artifact."
+         else:
+             prompt += "\n\nProduce a concise, specific Markdown artifact. Cite only source URLs already in the supplied research artifact."
+-    response = _response(prompt, model, web_search=(capability in {"research", "research_challenge", "targeted_research"}),
+-                         include_metadata=(capability == "research_challenge"), stage=spec["name"])
++    limits = {"max_tool_calls": TRUFFLE_HOUND_MAX_TOOL_CALLS,
++              "max_output_tokens": TRUFFLE_HOUND_MAX_OUTPUT_TOKENS} if capability == "truffle_hound" else {}
++    response = _response(prompt, model,
++                         web_search=(capability in {"research", "research_challenge", "targeted_research", "truffle_hound"}),
++                         include_metadata=(capability in {"research_challenge", "truffle_hound"}),
++                         stage=spec["name"], **limits)
+     response_metadata: dict[str, Any] = {}
+-    if capability == "research_challenge":
++    if capability in {"research_challenge", "truffle_hound"}:
+         content, response_metadata = response  # type: ignore[misc]
+     else:
+         content = response  # type: ignore[assignment]
++    if capability == "truffle_hound":
++        trace = [f"- Web tool calls: {response_metadata['web_tool_calls']}"]
++        for query in response_metadata["search_queries"]:
++            trace.append("- Search query: " + " ".join(query.split()))
++        if not response_metadata["search_queries"]:
++            trace.append("- The provider did not return query text for this response.")
++        content = content.rstrip() + "\n\n## Search trace from the provider\n\n" + "\n".join(trace)
+     path = run_dir / spec["output_file"]
+     # Publish each completed stage atomically before returning to the pipeline.
+     temporary_path = path.with_suffix(path.suffix + ".tmp")
+@@ -386,7 +419,8 @@ def save_feedback(run_id: str, feedback: str | Mapping[str, Any], *, artifact_na
+ def run_book_mission(material: str = "", *, topic: str | None = None, run_id: str | None = None,
+                      model: str | None = None, research_queries: list[str] | None = None,
+                      enable_research_challenge: bool = False,
+-                     enable_selective_re_research: bool = False) -> dict[str, Any]:
++                     enable_selective_re_research: bool = False,
++                     truffle_hound: bool = False) -> dict[str, Any]:
+     """Run the book workflow stages; original input is never changed."""
+     if not isinstance(material, str):
+         raise ValueError("material must be a string")
+@@ -399,6 +433,8 @@ def run_book_mission(material: str = "", *, topic: str | None = None, run_id: st
+     # Snapshot once so every stage receives the same immutable rendering of
+     # original user inputs, even as the artifact set grows through the mission.
+     common["_mission_anchor"] = _mission_anchor(common)
++    if truffle_hound and (enable_research_challenge or enable_selective_re_research):
++        raise ValueError("Choose Standard research to enable Challenge or Selective Re-Research.")
+     if enable_selective_re_research and not enable_research_challenge:
+         raise ValueError("Selective Re-Research requires Research Challenge to be enabled.")
+     artifacts: dict[str, dict[str, str]] = {}
+@@ -420,6 +456,11 @@ def run_book_mission(material: str = "", *, topic: str | None = None, run_id: st
+                     stage_result.get("artifact", {}).get("path", "<unknown>"))
+         return stage_result
+ 
++    if truffle_hound:
++        result = run_stage("Truffle Hound", "truffle_hound", common)
++        return {"run_id": run_id, "artifacts": {"research": result["artifact"]},
++                "status": "complete", "research_metadata": result["metadata"]}
++
+     result = run_stage("Research", "research", common)
+     artifacts["research"] = result["artifact"]
+     challenge_error = None
+diff --git a/skills/truffle-hound/SKILL.md b/skills/truffle-hound/SKILL.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..b442a2a74a62f1eea52eea1c1b1f8e0a0e1bb6f8
+--- /dev/null
++++ b/skills/truffle-hound/SKILL.md
+@@ -0,0 +1,26 @@
++---
++name: truffle-hound
++description: Find credible, surprising details that could improve one passage in an existing chapter.
++---
++
++# Truffle Hound
++
++Use web search for one editorial question. Read the supplied passage or baseline to see what the reader already knows and what decision, example or explanation could improve. When there is no baseline, use the topic to judge relevance and describe the possible use without claiming it is new to the manuscript.
++
++Start in original local languages. Pick two non-English languages with a reason to expect evidence on this question, unless the author sets a narrower language or region. Translate the underlying task and the words practitioners would actually use, including local job titles, institutions and terms for implementation notes or retrospectives. Search those terms before reaching for English summaries. Follow leads to original sources such as practitioner write-ups, professional associations, specialist newsletters, municipal records, trade journals, conference notes, or postmortems. Search adjacent professions if they can offer a mechanism that transfers to the reader’s situation. Use established sources where needed to verify context, corroborate a claim or test a plausible counterexample.
++
++For practitioner discovery, look for named authors with relevant hands-on experience, especially in specialist firms, independent practices and small teams in the selected region. Look for a concrete choice, trade-off or exception and the experience or published work behind it. A clearly reasoned practitioner interpretation can earn space alongside firsthand implementation accounts. Assess the particular article and its evidence. Firm size, follower counts and visibility are discovery signals at most.
++
++Start with where practitioners gather when the author has no shortlist of firms. Search local professional associations, event programmes and proceedings, specialist newsletters, and relevant communities in their own languages. Follow invited talks, cited articles and recommendations to the named practitioner and original work. If useful, report one direct link showing where the professional community encountered or shared the work. Label the relationship accurately, such as a programme listing, an editorial citation or a sponsor placement. Use public traffic or referral estimates only as secondary context when credible data is already available. A link or an invitation can show visibility in a professional community. It cannot establish how many practitioners visited the author's site or how much of its audience they represent. Keep credible sources in play when traffic is unknown.
++
++Use practitioner examples supplied in the mission as calibration for the kind of work and quality of reasoning to look for. Follow an archive or tag page through to an individual article with a named author. Look for comparable voices in the requested field and geography, and spend the search budget on new sources unless the question calls for checking an example. Two reference patterns are David Jarrard applying published thinking about change to healthcare leaders’ assumptions about urgency and trust, and Dan Hopmans writing from an ERP rollout about how temporary help becomes a permanent team responsibility. These illustrate a grounded interpretation and a firsthand account with practical choices.
++
++Look for a scene, detail, exception or contrast worth putting in a book for ordinary working people. Select for substance and relevance. Require a reader-level payoff, such as a better question to ask, a sharper distinction or a more memorable example. Group accounts of the same event. Obscurity, foreign origin and disagreement are reasons to look further, never reasons to lower the evidence standard.
++
++Return **zero to three findings in English**, each with:
++
++- **What happened or what the practitioner argues.** One or two sentences about a specific practice, observation or interpretation, with the basis for it.
++- **Why it earns space.** Say what it adds or changes and suggest the line, example or section it could replace or sharpen. A labelled candidate sentence is welcome.
++- **Original source.** Give the original-language title, direct URL, author or organisation, date if available, country if established, and language. Identify the evidence type and what it can support. Flag uncertain translations, sponsor involvement and unverified outcomes where relevant.
++
++Open original sources before treating them as read. A search snippet, a translation of a generic claim, or an unattributed anecdote is insufficient for a candidate addition. Keep unsupported but worthwhile leads clearly marked and out of the findings. Preserve the distinction between reported practice and independently substantiated results. Give a short discovery note naming languages tried, barriers to access and the strongest reason to follow up, if any. Return “No finding earns space yet” when appropriate. Keep the complete brief under 600 words.
+diff --git a/tests/test_truffle_hound.py b/tests/test_truffle_hound.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..270f2437eaf027b4b7cea4d93838ee0425e8e88f
+--- /dev/null
++++ b/tests/test_truffle_hound.py
+@@ -0,0 +1,82 @@
++from __future__ import annotations
++
++import tempfile
++import unittest
++from pathlib import Path
++from types import SimpleNamespace
++from unittest.mock import Mock, patch
++
++from scripts import kevos_book_harness as harness
++from ui import app_ui, bridge
++
++
++class TruffleHoundTests(unittest.TestCase):
++    def test_one_bounded_request_replaces_standard_discovery_and_preserves_native_queries(self):
++        query = "生成AI 実証実験 終了後 見直し"
++        response = SimpleNamespace(
++            status="completed",
++            output_text="# Truffle Hound\n\nNo finding earns space yet.",
++            usage={"total_tokens": 91},
++            output=[SimpleNamespace(type="web_search_call", action=SimpleNamespace(queries=[query]))],
++        )
++        create = Mock(return_value=response)
++        client = SimpleNamespace(responses=SimpleNamespace(create=create))
++        with tempfile.TemporaryDirectory() as tmp, patch.object(harness, "_client", return_value=(client, "test-model")), \
++                patch.object(harness, "_run_dir", side_effect=lambda run_id: Path(tmp) / run_id), \
++                patch.dict("os.environ", {"OPENAI_BACKGROUND_RESPONSES": "0"}):
++            result = harness.run_book_mission("We already covered training.", topic="What persisted?",
++                                             research_queries=[query], run_id="truffle-test", truffle_hound=True)
++            artifact = result["artifacts"]["research"]
++            self.assertEqual(set(result["artifacts"]), {"research"})
++            self.assertEqual(Path(artifact["path"]).name, "truffle-hound.md")
++            self.assertEqual(Path(artifact["path"]).read_text(encoding="utf-8").strip(), artifact["content"].strip())
++        create.assert_called_once()
++        request = create.call_args.kwargs
++        self.assertEqual(request["tools"], [{"type": "web_search"}])
++        self.assertEqual(request["max_tool_calls"], 8)
++        self.assertEqual(request["max_output_tokens"], 5000)
++        self.assertIn("Start in original local languages.", request["input"])
++        self.assertIn("Use practitioner examples supplied in the mission as calibration", request["input"])
++        self.assertIn("named authors with relevant hands-on experience", request["input"])
++        self.assertIn("Start with where practitioners gather", request["input"])
++        self.assertIn("Keep credible sources in play when traffic is unknown.", request["input"])
++        self.assertIn(query, request["input"])
++        self.assertIn("We already covered training.", request["input"])
++        self.assertNotIn("Perspective-Guided Discovery", request["input"])
++        self.assertIn(f"- Search query: {query}", artifact["content"])
++        self.assertIn("No finding earns space yet.", artifact["content"])
++        self.assertEqual(result["research_metadata"]["usage"]["total_tokens"], 91)
++
++    def test_mock_mission_appears_in_saved_runs_and_exports_only_its_own_brief(self):
++        with tempfile.TemporaryDirectory() as tmp, patch.object(harness, "ROOT", Path(tmp)), \
++                patch.object(bridge, "ROOT", Path(tmp)):
++            result = bridge.run_mission_backend("Chapter angle", topic="One test question", mock_mode=True, truffle_hound=True)
++            self.assertTrue(result["success"])
++            self.assertIn(result["run_id"], bridge.list_saved_runs())
++            saved = bridge.load_previous_run(result["run_id"])
++            self.assertTrue(saved["success"])
++            self.assertEqual(set(saved["artifacts"]), {"research"})
++            report = Path(saved["download_path"]).read_text(encoding="utf-8")
++            self.assertIn("No web searches were sent", report)
++            self.assertNotIn("Adversarial Review", report)
++
++    def test_ui_defaults_to_standard_and_offers_truffle_hound(self):
++        app = app_ui.build_app()
++        radios = [component for component in app.get_config_file()["components"] if component["type"] == "radio"]
++        mode = next(component for component in radios if component["props"]["label"] == "Mission type")
++        self.assertEqual(mode["props"]["value"], "Standard")
++        self.assertIn(["Truffle Hound", "Truffle Hound"], [list(choice) for choice in mode["props"]["choices"]])
++        callback = next(function for function in app.fns.values() if function.fn.__name__ == "handle_run_mission")
++        self.assertEqual(len(callback.inputs), 7)
++        with tempfile.TemporaryDirectory() as tmp, patch.object(harness, "ROOT", Path(tmp)), \
++                patch.object(bridge, "ROOT", Path(tmp)):
++            output = callback.fn("Chapter baseline", "Question", "", True, False, False, "Truffle Hound")
++        self.assertEqual(len(output), 12)
++        self.assertIn("TEST MODE COMPLETED", output[0])
++        self.assertIn("No web searches were sent", output[1])
++
++    def test_micro_mission_rejects_extra_paid_stages(self):
++        with patch.object(harness, "_response") as response:
++            with self.assertRaisesRegex(ValueError, "Choose Standard"):
++                harness.run_book_mission(topic="Question", truffle_hound=True, enable_research_challenge=True)
++        response.assert_not_called()
+diff --git a/ui/app_ui.py b/ui/app_ui.py
+index 08f06573cd6ba6297a8dba0eebc9036f3872bc49..643106b7ba8e91088c4686c1645ba01a281b7265 100644
+--- a/ui/app_ui.py
++++ b/ui/app_ui.py
+@@ -80,6 +80,12 @@ def build_app() -> gr.Blocks:
+                         label="Test Mode (Mock Data for Offline UI Evaluation)",
+                         value=False,
+                     )
++                    mission_type = gr.Radio(
++                        choices=["Standard", "Truffle Hound"],
++                        value="Standard",
++                        label="Mission type",
++                        info="Truffle Hound searches original-language sources for up to three chapter additions.",
++                    )
+                     challenge_checkbox = gr.Checkbox(
+                         label="Enable Research Challenge",
+                         value=False,
+@@ -89,7 +95,7 @@ def build_app() -> gr.Blocks:
+                         value=False,
+                         interactive=False,
+                     )
+-                    gr.Markdown("*Enable Research Challenge first. Selective Re-Research runs at most once when Challenge finds a credible unresolved question.*")
++                    gr.Markdown("*Standard missions can use Challenge and Selective Re-Research. Truffle Hound runs one search pass.*")
+                     run_btn = gr.Button(
+                         "Run Research Mission",
+                         variant="primary",
+@@ -193,8 +199,13 @@ def build_app() -> gr.Blocks:
+             outputs=[material_input],
+         )
+ 
+-        challenge_checkbox.change(fn=lambda enabled: gr.update(interactive=True) if enabled else gr.update(interactive=False, value=False),
+-                                  inputs=[challenge_checkbox], outputs=[rerearch_checkbox])
++        def reset_review_options(mode: str):
++            return gr.update(interactive=mode == "Standard", value=False), gr.update(interactive=False, value=False)
++
++        mission_type.change(fn=reset_review_options, inputs=[mission_type], outputs=[challenge_checkbox, rerearch_checkbox])
++        challenge_checkbox.change(fn=lambda enabled, mode: gr.update(interactive=True)
++                                  if enabled and mode == "Standard" else gr.update(interactive=False, value=False),
++                                  inputs=[challenge_checkbox, mission_type], outputs=[rerearch_checkbox])
+ 
+         def handle_recent_runs_change(selected_run: str | None) -> str:
+             return selected_run or ""
+@@ -223,8 +234,10 @@ def build_app() -> gr.Blocks:
+             mock_mode: bool,
+             enable_challenge: bool,
+             enable_rerearch: bool,
++            mode: str,
+         ):
+             try:
++                truffle_hound = mode == "Truffle Hound"
+                 clean_material = (material or "").strip()
+                 clean_topic = (topic or "").strip()
+                 if not clean_material and not clean_topic:
+@@ -237,8 +250,9 @@ def build_app() -> gr.Blocks:
+                     topic=topic,
+                     additional_directions=directions,
+                     mock_mode=mock_mode,
+-                    enable_research_challenge=enable_challenge,
+-                    enable_selective_re_research=enable_rerearch,
++                    enable_research_challenge=enable_challenge and not truffle_hound,
++                    enable_selective_re_research=enable_rerearch and not truffle_hound,
++                    truffle_hound=truffle_hound,
+                 )
+ 
+                 if not result.get("success"):
+@@ -254,7 +268,7 @@ def build_app() -> gr.Blocks:
+                 research_text = artifacts.get("research", {}).get("content", "*Empty research artifact*")
+                 challenge_text = artifacts.get("research_challenge", {}).get("content", "*Research Challenge was not enabled for this mission.*")
+                 selected_question_text = "*No further investigation was warranted.*"
+-                if enable_rerearch:
++                if enable_rerearch and not truffle_hound:
+                     selected_match = __import__("re").search(r"(?im)^Research question:\s*(.+)$", challenge_text)
+                     selected_question_text = (selected_match.group(1).strip() if selected_match else result.get("re_research_skip_reason", "No further investigation was warranted."))
+                 targeted_text = artifacts.get("targeted_research", {}).get("content", "*" + result.get("re_research_skip_reason", "Selective Re-Research was not run.") + "*")
+@@ -278,7 +292,15 @@ def build_app() -> gr.Blocks:
+                 elif is_mock:
+                     status_html = (
+                         f'<div class="status-box status-mock">⚠️ <strong>TEST MODE COMPLETED (Simulated):</strong> '
+-                        f'Displaying mock research & critique for UI evaluation. Run ID: <code>{run_id}</code></div>'
++                        f'Displaying mock research for UI evaluation. Run ID: <code>{run_id}</code></div>'
++                    )
++                elif truffle_hound:
++                    usage = result.get("research_metadata", {}).get("usage", {})
++                    tokens = usage.get("total_tokens")
++                    spent = f" {tokens} tokens." if tokens is not None else ""
++                    status_html = (
++                        f'<div class="status-box status-success">✅ <strong>Truffle Hound completed:</strong> '
++                        f'Open Research Dossier for the shortlist and search trace.{spent} Run ID: <code>{run_id}</code></div>'
+                     )
+                 else:
+                     challenge_meta = result.get("challenge_metadata", {})
+@@ -326,7 +348,7 @@ def build_app() -> gr.Blocks:
+ 
+         run_btn.click(
+             fn=handle_run_mission,
+-            inputs=[material_input, topic_input, directions_input, mock_checkbox, challenge_checkbox, rerearch_checkbox],
++            inputs=[material_input, topic_input, directions_input, mock_checkbox, challenge_checkbox, rerearch_checkbox, mission_type],
+             outputs=[
+                 status_banner,
+                 research_output,
+diff --git a/ui/bridge.py b/ui/bridge.py
+index 58d9e45204ce47dbfcc37bc1e072631b1fbdde3d..defe27c9c8dbe035718a844458478580e8167073 100644
+--- a/ui/bridge.py
++++ b/ui/bridge.py
+@@ -27,6 +27,7 @@ from scripts.kevos_book_harness import (
+ 
+ # Concurrency lock to prevent accidental duplicate paid API requests
+ _MISSION_LOCK = threading.Lock()
++TRUFFLE_HOUND_FILE = "truffle-hound.md"
+ 
+ 
+ def is_mission_busy() -> bool:
+@@ -170,6 +171,13 @@ def generate_consolidated_report(run_id: str, artifacts: dict[str, Any], topic:
+         except Exception:
+             feedback_text = ""
+ 
++    if Path(artifacts.get("research", {}).get("path", "")).name == TRUFFLE_HOUND_FILE:
++        parts = ["# KevOS Agent Bench — Truffle Hound", f"**Run ID:** `{run_id}`", research_text]
++        if feedback_text.strip():
++            parts.extend(["## Reviewer Feedback Log", feedback_text.strip()])
++        report_path.write_text("\n\n".join(parts) + "\n", encoding="utf-8")
++        return str(report_path)
++
+     challenge_heading = bool(challenge_text)
+     parts = [
+         f"# KevOS Agent Bench — Research Mission Report",
+@@ -217,6 +225,7 @@ def run_mission_backend(
+     mock_mode: bool = False,
+     enable_research_challenge: bool = False,
+     enable_selective_re_research: bool = False,
++    truffle_hound: bool = False,
+ ) -> dict[str, Any]:
+     """Execute research mission using backend hooks or test mock mode."""
+     # Check concurrency lock
+@@ -231,6 +240,9 @@ def run_mission_backend(
+     try:
+         clean_material = (material or "").strip()
+         clean_topic = (topic or "").strip()
++        if truffle_hound and (enable_research_challenge or enable_selective_re_research):
++            return {"success": False, "error": "Choose Standard research to enable Challenge or Selective Re-Research.",
++                    "run_id": None, "mock": False}
+         if enable_selective_re_research and not enable_research_challenge:
+             return {"success": False, "error": "Selective Re-Research requires Research Challenge to be enabled.", "run_id": None, "mock": False}
+         if not clean_material and not clean_topic:
+@@ -250,7 +262,8 @@ def run_mission_backend(
+ 
+         if mock_mode:
+             # Simulated offline test execution for UI evaluation
+-            return _run_mock_mission(clean_material, clean_topic, queries, enable_research_challenge, enable_selective_re_research)
++            return _run_mock_mission(clean_material, clean_topic, queries, enable_research_challenge,
++                                     enable_selective_re_research, truffle_hound=truffle_hound)
+ 
+         # Real backend invocation
+         result = run_book_mission(
+@@ -259,6 +272,7 @@ def run_mission_backend(
+             research_queries=queries,
+             enable_research_challenge=enable_research_challenge,
+             enable_selective_re_research=enable_selective_re_research,
++            truffle_hound=truffle_hound,
+         )
+ 
+         run_id = result.get("run_id", "")
+@@ -276,6 +290,7 @@ def run_mission_backend(
+             "mock": False,
+             "challenge_error": result.get("challenge_error"),
+             "challenge_metadata": result.get("challenge_metadata", {}),
++            "research_metadata": result.get("research_metadata", {}),
+             "re_research_skip_reason": result.get("re_research_skip_reason", ""),
+             "targeted_research_error": result.get("targeted_research_error"),
+         }
+@@ -307,6 +322,7 @@ def load_previous_run(run_id: str) -> dict[str, Any]:
+         ("consolidated_findings", "consolidated-findings.md"),
+         ("adversarial_review", "adversarial-review.md"),
+         ("editorial_enrichment", "editorial-enrichment.md"),
++        ("truffle_hound", TRUFFLE_HOUND_FILE),
+     ]:
+         try:
+             art = get_artifact(clean_id, filename)
+@@ -320,6 +336,9 @@ def load_previous_run(run_id: str) -> dict[str, Any]:
+             "error": f"Could not load artifacts for run '{clean_id}': {'; '.join(errors)}",
+         }
+ 
++    if "truffle_hound" in artifacts:
++        artifacts = {"research": artifacts["truffle_hound"]}
++
+     # Generate or locate consolidated report
+     download_path = generate_consolidated_report(clean_id, artifacts)
+ 
+@@ -370,12 +389,21 @@ def record_user_feedback(run_id: str, feedback: str, target_artifact: str | None
+ 
+ def _run_mock_mission(material: str, topic: str, queries: list[str] | None,
+                       enable_research_challenge: bool = False,
+-                      enable_selective_re_research: bool = False) -> dict[str, Any]:
++                      enable_selective_re_research: bool = False,
++                      truffle_hound: bool = False) -> dict[str, Any]:
+     """Simulate a test mission for offline UI verification without making live API calls."""
+     run_id = f"book-mock-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+     run_dir = ROOT / "runs" / run_id / "kevos-book"
+     run_dir.mkdir(parents=True, exist_ok=True)
+ 
++    if truffle_hound:
++        content = f"# Truffle Hound — {topic}\n\n*Simulated run. No web searches were sent.*\n\nNo finding earns space yet.\n"
++        path = run_dir / TRUFFLE_HOUND_FILE
++        path.write_text(content, encoding="utf-8")
++        artifacts = {"research": {"path": str(path), "content": content}}
++        return {"success": True, "run_id": run_id, "artifacts": artifacts, "status": "complete", "mock": True,
++                "download_path": generate_consolidated_report(run_id, artifacts, topic=topic)}
++
+     disclaimer = (
+         "> ⚠️ **MOCK / TEST DATA**: This run was executed in Test Mode for UI evaluation. "
+         "No live API requests were made.\n\n"
